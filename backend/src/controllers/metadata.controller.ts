@@ -1,4 +1,70 @@
 import type { Request, Response } from "express";
+import dns from "node:dns/promises";
+import net from "node:net";
+
+function isPrivateIp(address: string): boolean {
+  const version = net.isIP(address);
+  if (version === 4) {
+    const [a = 0, b = 0] = address.split(".").map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (version === 6) {
+    const lower = address.toLowerCase();
+    if (lower === "::1" || lower === "::") return true;
+    if (lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("fe80:")) return true;
+    if (lower.startsWith("::ffff:")) return isPrivateIp(lower.slice(7));
+    return false;
+  }
+  return true;
+}
+
+async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("UNSAFE_PROTOCOL");
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) {
+    throw new Error("UNSAFE_HOST");
+  }
+  if (net.isIP(hostname)) {
+    if (isPrivateIp(hostname)) throw new Error("UNSAFE_IP");
+    return parsed;
+  }
+  const records = await dns.lookup(hostname, { all: true });
+  if (!records.length || records.some((r) => isPrivateIp(r.address))) {
+    throw new Error("UNSAFE_IP");
+  }
+  return parsed;
+}
+
+async function safeFetchPreview(initialUrl: string, signal: AbortSignal): Promise<{ response: globalThis.Response; url: URL }> {
+  let currentUrl = initialUrl;
+  for (let i = 0; i <= 5; i++) {
+    const safeUrl = await assertSafePublicUrl(currentUrl);
+    const response = await fetch(safeUrl.toString(), {
+      headers: {
+        "User-Agent": "SlateBot/1.0 (+https://slate.dev)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
+      redirect: "manual",
+      signal,
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) throw new Error("INVALID_REDIRECT");
+      currentUrl = new URL(location, safeUrl).toString();
+      continue;
+    }
+    return { response, url: safeUrl };
+  }
+  throw new Error("TOO_MANY_REDIRECTS");
+}
 
 export async function getLinkPreview(req: Request, res: Response): Promise<void> {
   const urlString = req.query["url"] as string;
@@ -7,22 +73,11 @@ export async function getLinkPreview(req: Request, res: Response): Promise<void>
     return;
   }
 
-  try {
-    const url = new URL(urlString);
-    
-    // Set a timeout using AbortController
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
 
-    const response = await fetch(url.toString(), {
-      headers: {
-        "User-Agent": "SlateBot/1.0 (+https://slate.dev)",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      },
-      signal: controller.signal
-    });
-    
-    clearTimeout(timeout);
+  try {
+    const { response, url } = await safeFetchPreview(urlString, controller.signal);
 
     if (!response.ok) {
       res.status(response.status).json({ error: "Failed to fetch URL" });
@@ -87,7 +142,12 @@ export async function getLinkPreview(req: Request, res: Response): Promise<void>
       url: url.toString()
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Failed to parse URL metadata";
-    res.status(500).json({ error: msg });
+    if (err instanceof Error && (err.message === "UNSAFE_PROTOCOL" || err.message === "UNSAFE_HOST" || err.message === "UNSAFE_IP")) {
+      res.status(400).json({ error: "URL is not allowed" });
+      return;
+    }
+    res.status(500).json({ error: "Failed to parse URL metadata" });
+  } finally {
+    clearTimeout(timeout);
   }
 }
